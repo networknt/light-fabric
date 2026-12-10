@@ -27,78 +27,6 @@ use crate::websocket::InboundEvent;
 const OUTBOUND_QUEUE_CAPACITY: usize = 100;
 
 #[derive(Debug)]
-struct NoHostnameVerifier {
-    roots: Arc<rustls::RootCertStore>,
-    supported_algs: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl rustls::client::danger::ServerCertVerifier for NoHostnameVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let cert = match rustls::server::ParsedCertificate::try_from(end_entity) {
-            Ok(cert) => cert,
-            Err(error) => {
-                log_controller_certificate_verification_failure(
-                    "parse peer certificate",
-                    false,
-                    end_entity,
-                    intermediates,
-                    &error,
-                );
-                return Err(error);
-            }
-        };
-
-        if let Err(error) = rustls::client::verify_server_cert_signed_by_trust_anchor(
-            &cert,
-            &self.roots,
-            intermediates,
-            now,
-            self.supported_algs.all,
-        ) {
-            log_controller_certificate_verification_failure(
-                "verify peer certificate chain",
-                false,
-                end_entity,
-                intermediates,
-                &error,
-            );
-            return Err(error);
-        }
-
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
-}
-
-#[derive(Debug)]
 struct LoggingHostnameVerifier {
     inner: Arc<rustls::client::WebPkiServerVerifier>,
 }
@@ -123,7 +51,6 @@ impl rustls::client::danger::ServerCertVerifier for LoggingHostnameVerifier {
             Err(error) => {
                 log_controller_certificate_verification_failure(
                     "verify peer certificate",
-                    true,
                     end_entity,
                     intermediates,
                     &error,
@@ -177,7 +104,6 @@ fn certificate_identity(certificate: &CertificateDer<'_>) -> CertificateIdentity
 
 fn log_controller_certificate_verification_failure(
     verification_step: &str,
-    verify_hostname: bool,
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
     error: &rustls::Error,
@@ -196,7 +122,6 @@ fn log_controller_certificate_verification_failure(
 
     error!(
         verification_step,
-        verify_hostname,
         peer_cert_subject = %peer.subject,
         peer_cert_issuer = %peer.issuer,
         intermediate_cert_count = intermediates.len(),
@@ -310,7 +235,6 @@ pub struct PortalRegistryClient {
     outbound_tx: Arc<Mutex<Option<mpsc::Sender<RuntimeSessionOutput>>>>,
     registration_tx: watch::Sender<RegistrationState>,
     ca_certificate: Mutex<Option<Vec<u8>>>,
-    verify_hostname: Mutex<bool>,
     pending_requests: PendingRequests,
     heartbeat_interval: Duration,
     control_candidates: Mutex<Vec<ControlCandidate>>,
@@ -379,7 +303,6 @@ impl PortalRegistryClient {
             outbound_tx: Arc::new(Mutex::new(None)),
             registration_tx,
             ca_certificate: Mutex::new(None),
-            verify_hostname: Mutex::new(true),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             heartbeat_interval: Duration::from_secs(30),
             control_candidates: Mutex::new(vec![ControlCandidate::legacy_json()]),
@@ -391,11 +314,6 @@ impl PortalRegistryClient {
 
     pub fn with_ca_certificate(mut self, ca_cert: Vec<u8>) -> Self {
         self.ca_certificate = Mutex::new(Some(ca_cert));
-        self
-    }
-
-    pub fn with_verify_hostname(mut self, verify: bool) -> Self {
-        self.verify_hostname = Mutex::new(verify);
         self
     }
 
@@ -422,7 +340,6 @@ impl PortalRegistryClient {
         &self,
         controller_url: &str,
         ca_certificate: Option<Vec<u8>>,
-        verify_hostname: bool,
     ) -> anyhow::Result<()> {
         let url = Url::parse(controller_url)?;
         {
@@ -432,10 +349,6 @@ impl PortalRegistryClient {
         {
             let mut guard = self.ca_certificate.lock().await;
             *guard = ca_certificate;
-        }
-        {
-            let mut guard = self.verify_hostname.lock().await;
-            *guard = verify_hostname;
         }
         self.advance_connection_generation();
         Ok(())
@@ -663,52 +576,22 @@ impl PortalRegistryClient {
         let mut generation_rx = self.connection_generation_tx.subscribe();
         let controller_url = self.controller_url.lock().await.clone();
         let ca_certificate = self.ca_certificate.lock().await.clone();
-        let verify_hostname = *self.verify_hostname.lock().await;
-
-        let connector = if controller_url.scheme() == "wss"
-            && (ca_certificate.is_some() || !verify_hostname)
-        {
-            if !verify_hostname && ca_certificate.is_none() {
-                return Err(anyhow::anyhow!(
-                    "verify_hostname=false requires an explicit CA certificate for portal-registry; set startup.bootstrapCaCertPath or client.caCertPath"
-                ));
-            }
-
+        let connector = if controller_url.scheme() == "wss" && ca_certificate.is_some() {
             let (root_store, ca_cert_count) = root_store_with_ca_bundle(ca_certificate.as_deref())?;
             info!(
                 controller_url = %controller_url,
                 ca_cert_count,
-                verify_hostname,
                 "loaded portal-registry CA certificate bundle"
             );
 
-            let builder = rustls::ClientConfig::builder();
-            let root_store = Arc::new(root_store);
-
-            if !verify_hostname {
-                let supported_algs = rustls::crypto::CryptoProvider::get_default()
-                    .map(|provider| provider.signature_verification_algorithms)
-                    .unwrap_or_else(|| {
-                        rustls::crypto::ring::default_provider().signature_verification_algorithms
-                    });
-                let verifier = Arc::new(NoHostnameVerifier {
-                    roots: Arc::clone(&root_store),
-                    supported_algs,
-                });
-                let config = builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth();
-                Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-            } else {
-                let inner = rustls::client::WebPkiServerVerifier::builder(root_store).build()?;
-                let verifier = Arc::new(LoggingHostnameVerifier { inner });
-                let config = builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth();
-                Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-            }
+            let inner =
+                rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store)).build()?;
+            let verifier = Arc::new(LoggingHostnameVerifier { inner });
+            let config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
         } else {
             None
         };
@@ -1998,6 +1881,52 @@ mod tests {
             .to_string();
         assert!(error.contains("superseded"));
         server.abort();
+    }
+
+    #[test]
+    fn controller_certificate_requires_trusted_chain_and_matching_hostname() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+
+        let ca = include_bytes!("../../../patches/pingora-core/tests/keys/loopback-ca.pem");
+        let mut leaf =
+            include_bytes!("../../../patches/pingora-core/tests/keys/loopback-server.pem")
+                .as_slice();
+        let certificate = rustls_pemfile::certs(&mut leaf).next().unwrap().unwrap();
+
+        let (roots, _) = root_store_with_ca_bundle(Some(ca)).unwrap();
+        let verifier = LoggingHostnameVerifier {
+            inner: rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        };
+        let localhost = ServerName::try_from("localhost").unwrap();
+        let other_host = ServerName::try_from("different.example").unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(&certificate, &[], &localhost, &[], UnixTime::now())
+                .is_ok()
+        );
+        assert!(matches!(
+            verifier.verify_server_cert(&certificate, &[], &other_host, &[], UnixTime::now()),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                    | rustls::CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+
+        let (roots, _) = root_store_with_ca_bundle(None).unwrap();
+        let verifier = LoggingHostnameVerifier {
+            inner: rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        };
+        assert!(matches!(
+            verifier.verify_server_cert(&certificate, &[], &localhost, &[], UnixTime::now()),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
     }
 
     #[test]

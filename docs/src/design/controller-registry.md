@@ -65,9 +65,11 @@ When a connection is lost, terminated, or fails to initialize, the client retrie
 - **Thundering Herd Prevention**: Jitter prevents synchronized gateway instances (e.g., in a Kubernetes cluster) from flooding the control plane with connection requests at the exact same moment when it restarts.
 
 ### 4. TLS & Certificate Verification
-The client supports establishing WSS connections with two cert verification modes:
-- **Standard Verification** (`verifyHostname: true`): Validates the server certificate chain against loaded CA certificates and verifies that the certificate hostname matches the controller domain.
-- **No-Hostname Verification** (`verifyHostname: false`): Useful in local development or custom routing networks. It validates the certificate chain against the trusted CA bundle but bypasses hostname verification.
+For WSS, the registry validates the controller's certificate chain and
+matches the controller URL's hostname or IP address against the certificate's
+subject alternative names (SANs). Configure a CA bundle for private issuers and
+use a controller URL that matches a SAN, including in development.
+The shared client `verifyHostname` setting does not control Portal Registry WSS.
 
 ---
 
