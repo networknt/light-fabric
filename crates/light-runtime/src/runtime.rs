@@ -1142,11 +1142,6 @@ where
         {
             client = client.with_ca_certificate(ca_certificate);
         }
-        let verify_hostname = client_config
-            .as_ref()
-            .map(|config| config.tls.verify_hostname)
-            .unwrap_or(true);
-        client = client.with_verify_hostname(verify_hostname);
         Ok(Some(Arc::new(client)))
     }
 
@@ -1318,23 +1313,12 @@ where
             &runtime_config.bootstrap,
             runtime_config.client.as_ref(),
         )?;
-        let verify_hostname = runtime_config
-            .client
-            .as_ref()
-            .map(|c| c.tls.verify_hostname)
-            .unwrap_or(true);
-        if !verify_hostname {
-            warn!(
-                "TLS hostname verification is disabled for the portal-registry client; this weakens server identity validation"
-            );
-        }
         let ca_cert_path = ca_certificate
             .as_ref()
             .map(|(path, _)| path.display().to_string())
             .unwrap_or_else(|| "<none>".to_string());
         info!(
             controller_url = %ws_url,
-            verify_hostname,
             ca_cert_path = %ca_cert_path,
             ca_cert_configured = ca_certificate.is_some(),
             "portal-registry TLS configuration"
@@ -1356,7 +1340,7 @@ where
                     ))
                 })?;
             client
-                .configure_connection(&ws_url, ca_certificate, verify_hostname)
+                .configure_connection(&ws_url, ca_certificate)
                 .await
                 .map_err(|e| {
                     RuntimeError::Unsupported(format!(
@@ -1384,7 +1368,6 @@ where
             if let Some(ca_certificate) = ca_certificate {
                 client = client.with_ca_certificate(ca_certificate);
             }
-            client = client.with_verify_hostname(verify_hostname);
             Arc::new(client)
         };
         let mut runtime_handler = RuntimeMcpHandler::new(

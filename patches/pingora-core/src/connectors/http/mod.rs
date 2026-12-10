@@ -353,40 +353,35 @@ mod tests {
             .unwrap()
             .port()
     }
-    // Creates a test connector for integration/unit tests.
-    // For rustls, only ConnectorOptions are used here; the actual dangerous verifier is patched in the TLS connector.
-    fn create_test_connector() -> Connector<MockConnector> {
-        #[cfg(feature = "rustls")]
-        let custom_transport = {
-            let options = ConnectorOptions::new(1);
-            TransportConnector::new(Some(options))
-        };
-        #[cfg(not(feature = "rustls"))]
-        let custom_transport = TransportConnector::new(None);
+    fn create_test_connector(ca_file: Option<&str>) -> Connector<MockConnector> {
+        let mut options = ConnectorOptions::new(1);
+        options.ca_file = ca_file.map(str::to_owned);
         Connector {
-            h1: v1::Connector::new(None),
-            h2: v2::Connector::new(None),
+            h1: v1::Connector::new(Some(options.clone())),
+            h2: v2::Connector::new(Some(options.clone())),
             custom: MockConnector {
-                transport: custom_transport,
+                transport: TransportConnector::new(Some(options)),
                 reusable: Arc::new(Mutex::new(false)),
             },
         }
     }
 
-    // Creates a test peer that uses a custom ALPN protocol and disables cert/hostname verification for tests.
     fn create_peer_with_custom_proto(port: u16, proto: &[u8]) -> HttpPeer {
         let mut peer = HttpPeer::new(("127.0.0.1", port), true, "localhost".into());
         let mut options = PeerOptions::new();
         options.alpn = ALPN::Custom(CustomALPN::new(proto.to_vec()));
-        // Disable cert verification for this test (self-signed or invalid certs are OK)
-        options.verify_cert = false;
-        options.verify_hostname = false;
         peer.options = options;
         peer
     }
     async fn build_custom_tls_listener(port: u16, custom_alpn: CustomALPN) -> TransportStack {
-        let cert_path = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
-        let key_path = format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR"));
+        let cert_path = format!(
+            "{}/tests/keys/loopback-server.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let key_path = format!(
+            "{}/tests/keys/loopback-server-key.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let addr = format!("127.0.0.1:{}", port);
         let mut listeners = Listeners::new();
         let mut tls_settings = TlsSettings::intermediate(&cert_path, &key_path).unwrap();
@@ -431,7 +426,10 @@ mod tests {
         // Wait for server to start up
         sleep(Duration::from_millis(100)).await;
 
-        let connector = create_test_connector();
+        let connector = create_test_connector(Some(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/keys/loopback-ca.pem"
+        )));
         let peer = create_peer_with_custom_proto(port, &custom_protocol);
 
         // Check that the agreed ALPN is custom and matches the expected value
@@ -489,7 +487,10 @@ mod tests {
         // Wait for server to start up
         sleep(Duration::from_millis(100)).await;
 
-        let connector = create_test_connector();
+        let connector = create_test_connector(Some(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/keys/loopback-ca.pem"
+        )));
         let peer = create_peer_with_custom_proto(port, &custom_protocol);
 
         // Verify that there is no agreed ALPN
@@ -518,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn test_custom_client_non_custom_upstream() {
         let custom_proto = b"custom".to_vec();
-        let connector = create_test_connector();
+        let connector = create_test_connector(None);
         // Upstream supports H1 and H2
         let mut peer = HttpPeer::new(("1.1.1.1", 443), true, "one.one.one.one".into());
         // Client sets upstream ALPN as custom protocol
@@ -552,60 +553,5 @@ mod tests {
             HttpSession::H2(_) => panic!("expect h1"),
             HttpSession::Custom(_) => panic!("expect h1"),
         }
-    }
-}
-
-// Used for disabling certificate/hostname verification in rustls for tests and custom ALPN/self-signed scenarios.
-#[cfg(all(test, feature = "rustls"))]
-pub mod rustls_no_verify {
-    use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
-    use rustls::pki_types::{CertificateDer, ServerName};
-    use rustls::Error as TLSError;
-    use std::sync::Arc;
-    #[derive(Debug)]
-    pub struct NoCertificateVerification;
-
-    impl ServerCertVerifier for NoCertificateVerification {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer,
-            _intermediates: &[CertificateDer],
-            _server_name: &ServerName,
-            _scts: &[u8],
-            _now: rustls::pki_types::UnixTime,
-        ) -> Result<ServerCertVerified, TLSError> {
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, TLSError> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, TLSError> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::CryptoProvider::get_default()
-                .expect("default crypto provider installed")
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
-    pub fn apply_no_verify(config: &mut rustls::ClientConfig) {
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(NoCertificateVerification));
     }
 }

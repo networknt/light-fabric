@@ -376,8 +376,14 @@ mod test {
         use tokio::io::AsyncReadExt;
 
         let addr = "127.0.0.1:7103";
-        let cert_path = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
-        let key_path = format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR"));
+        let cert_path = format!(
+            "{}/tests/keys/loopback-server.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let key_path = format!(
+            "{}/tests/keys/loopback-server-key.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let mut listeners = Listeners::tls(addr, &cert_path, &key_path).unwrap();
         let listener = listeners
             .build(
@@ -403,8 +409,11 @@ mod test {
         // make sure the above starts before the lines below
         sleep(Duration::from_millis(10)).await;
 
+        let ca = reqwest::Certificate::from_pem(include_bytes!("../../tests/keys/loopback-ca.pem"))
+            .unwrap();
         let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca)
             .build()
             .unwrap();
 

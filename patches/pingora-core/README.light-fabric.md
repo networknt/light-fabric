@@ -27,6 +27,10 @@ optionally wrapped by Pingora rustls. Unknown/custom transports and HTTP/2 do no
 qualify. Ordinary `write_request_header` retains upstream behavior. The original
 upstream examples and certificates are test fixtures, not deployment credentials.
 
+The loopback TLS listener and custom ALPN tests trust `tests/keys/loopback-ca.pem`.
+The signed server certificate covers `localhost` and `127.0.0.1`. Its private
+key is a test fixture. The CA signing key is absent from the repository.
+
 Targeted tests:
 
 ```sh
